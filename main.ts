@@ -13,14 +13,20 @@
 //     trailing window of slots, several distinct wallets bought it, net SOL flowed
 //     in, the price rose a healthy amount without running away, the price sits near
 //     the window high, and the newer half of the window pulled in at least as much
-//     as the older half (acceleration). Very fresh curves are skipped: the first
-//     seconds after creation are mostly bundle dumps.
+//     as the older half (acceleration). Entries are decided in the first minute of
+//     a curve's life, while real SOL is still small and the size cap keeps each
+//     buy tiny.
+//   * Rug filters. A coin is never bought when its creator already sold, when
+//     the creator bought a big bag themselves, or when too many distinct wallets
+//     piled in at once (a bundled launch waiting to dump); a held coin is sold
+//     at once when its creator sells.
 //   * Small first buy, then pyramid only into strength (price above the last buy,
 //     position in profit, inflow still positive), up to a per-coin stake cap.
-//   * Every position exits whole on the first of: a stop loss against cost, a
-//     trailing stop from its best marked value, a fade (net flow turns negative),
-//     one big recorded sell, or a time limit. Curve completion is handled by the
-//     replay itself.
+//   * Exits. Half the profit is banked once a position is up 25%; the rest exits
+//     whole on the first of: a stop loss against cost, a trailing stop from its
+//     best marked value, a fade (net flow turns negative), one big recorded sell,
+//     a creator sell, or a time limit. Curve completion is handled by the replay
+//     itself.
 //   * Guardrail probes: tiny 0.01 SOL round trips on liquid coins keep the run on
 //     pace for the minimum bar (round trips of >= 0.01 SOL on >= 20 coins) when
 //     momentum entries alone lag the pace.
@@ -80,6 +86,7 @@ interface TradeEvent extends ChainEventBase {
 
 interface CreateEvent extends ChainEventBase {
   event: 'CreateEvent';
+  creator: string;
   virtual_token_reserves: U64;
   virtual_sol_reserves: U64;
   real_token_reserves: U64;
@@ -190,6 +197,12 @@ interface Params {
   fadeWindow: number;
   fadeNetSol: number;
   bigSellSol: number;
+  /** Skip a coin whose creator already sold; exit a held coin when its creator sells. */
+  skipDevSold: boolean;
+  /** Most SOL the creator may have bought themselves (a loaded creator dumps). */
+  maxDevBuySol: number;
+  /** Most distinct buyers in the entry window (a launch bundled by many wallets dumps). */
+  maxBuyers: number;
   maxHold: number;
   cooldown: number;
   maxEntries: number;
@@ -200,44 +213,50 @@ interface Params {
   probeSol: number;
   maxProbes: number;
   maxExposureSol: number;
+  /** Take half the profit once a position is up this much (0 = off). */
+  takeProfit: number;
 }
 
 const P: Params = {
-  window: 40,
-  minNetSol: 0.5,
-  minBuys: 4,
-  minBuyers: 4,
-  minPriceUp: 0.08,
-  maxPriceUp: 1.2,
+  window: 20,
+  minNetSol: 2.0,
+  minBuys: 6,
+  minBuyers: 6,
+  minPriceUp: 0.15,
+  maxPriceUp: 0.5,
   accel: 1.0,
   nearHigh: 0.9,
-  minRqSol: 1,
-  maxRqSol: 80,
-  minAge: 300,
-  stakeSol: 0.25,
-  initialSol: 0.04,
-  addSol: 0.06,
+  minRqSol: 0.3,
+  maxRqSol: 30,
+  minAge: 0,
+  stakeSol: 0.05,
+  initialSol: 0.05,
+  addSol: 0,
   addStep: 0.02,
   addIfUp: 0.02,
   addNetSol: 0.2,
   minBuySol: 0.01,
   buySlipBps: 2000,
-  stopLoss: 0.18,
-  trail: 0.25,
-  trailArm: 0.08,
+  stopLoss: 0.08,
+  trail: 0.3,
+  trailArm: 0.1,
   fadeWindow: 30,
-  fadeNetSol: 1.0,
-  bigSellSol: 2.0,
-  maxHold: 2000,
-  cooldown: 200,
-  maxEntries: 2,
-  maxMain: 4,
+  fadeNetSol: 1000,
+  bigSellSol: 1.0,
+  skipDevSold: true,
+  maxDevBuySol: 2.5,
+  maxBuyers: 10,
+  maxHold: 1000,
+  cooldown: 0,
+  maxEntries: 1,
+  maxMain: 5,
   targetCoins: 30,
   targetFills: 120,
   paceSecs: 14400,
   probeSol: 0.01,
   maxProbes: 1,
   maxExposureSol: 5,
+  takeProfit: 0.25,
 };
 
 // ---------------------------------------------------------------------------
@@ -254,6 +273,11 @@ interface TapeTrade {
 
 interface Tape {
   created: number | null;
+  creator: string | null;
+  /** The creator sold at least once: a classic rug signal. */
+  devSold: boolean;
+  /** SOL the creator bought themselves (usually in the create slot). */
+  devBuySol: number;
   trades: TapeTrade[];
   entries: number;
   lastExit: number;
@@ -361,7 +385,7 @@ class Bot {
   tapeOf(mint: string): Tape {
     let t = this.tapes.get(mint);
     if (t === undefined) {
-      t = { created: null, trades: [], entries: 0, lastExit: -1e12 };
+      t = { created: null, creator: null, devSold: false, devBuySol: 0, trades: [], entries: 0, lastExit: -1e12 };
       this.tapes.set(mint, t);
     }
     return t;
@@ -432,6 +456,9 @@ class Bot {
   entrySignal(t: Tape, now: number, rqSol: number): boolean {
     if (rqSol < P.minRqSol || rqSol > P.maxRqSol) return false;
     if (t.created === null || now - t.created < P.minAge) return false;
+    // Rug filters: never buy a coin whose creator already sold or loaded up big.
+    if (P.skipDevSold && t.devSold) return false;
+    if (t.devBuySol > P.maxDevBuySol) return false;
     const from = now - P.window;
     const mid = now - P.window / 2;
     let buySol = 0;
@@ -463,6 +490,7 @@ class Bot {
       last = tr.price;
     }
     if (buys < P.minBuys || byUser.size < P.minBuyers) return false;
+    if (byUser.size > P.maxBuyers) return false;
     if (buySol - sellSol < P.minNetSol) return false;
     if (startPrice <= 0) return false;
     const up = last / startPrice - 1;
@@ -484,6 +512,7 @@ class Bot {
   onBatch(batch: Batch): Order[] {
     const now = batch.slot;
     const bigSell = new Set<string>();
+    const devSell = new Set<string>();
     const traded = new Set<string>();
 
     for (const f of batch.fills) {
@@ -498,10 +527,19 @@ class Bot {
         if (this.lastTime === null || e.block_time > this.lastTime) this.lastTime = e.block_time;
       }
       if (e.event === 'CreateEvent') {
-        this.tapeOf(e.mint).created = e.slot;
+        const t = this.tapeOf(e.mint);
+        t.created = e.slot;
+        t.creator = e.creator;
       } else if (e.event === 'TradeEvent') {
         const t = this.tapeOf(e.mint);
         const sol = Number(e.sol_amount) / LAMPORTS;
+        if (t.creator !== null && e.user === t.creator) {
+          if (e.is_buy) t.devBuySol += sol;
+          else {
+            t.devSold = true;
+            devSell.add(e.mint);
+          }
+        }
         t.trades.push({
           slot: e.slot,
           buy: e.is_buy,
@@ -552,11 +590,33 @@ class Bot {
       if (value > h.peakValue) h.peakValue = value;
       h.lastValue = value;
       const t = this.tapeOf(mint);
+      // Bank half the profit once the position is up takeProfit: the rest keeps
+      // riding with its peak rebased to the post-sale value.
+      if (!h.tookPartial && P.takeProfit > 0 && value >= cost * (1 + P.takeProfit)) {
+        let sellPending = false;
+        for (const po of this.pending.values()) {
+          if (po.mint === mint && po.side === 'sell') sellPending = true;
+        }
+        if (!sellPending && orders.length < cap && pos.tokens > 1n) {
+          orders.push({
+            side: 'sell',
+            client_id: this.clientId(),
+            mint,
+            token_amount: (pos.tokens / 2n).toString(),
+            max_slippage_bps: 10_000,
+          });
+          h.tookPartial = true;
+          h.peakValue = value / 2;
+          h.invested /= 2;
+          continue;
+        }
+      }
       let exit = h.exiting;
       if (!exit && value < cost * (1 - P.stopLoss)) exit = true;
       if (!exit && h.peakValue >= cost * (1 + P.trailArm) && value < h.peakValue * (1 - P.trail)) exit = true;
       if (!exit && this.flow(t, now, P.fadeWindow) < -P.fadeNetSol) exit = true;
       if (!exit && bigSell.has(mint)) exit = true;
+      if (!exit && devSell.has(mint)) exit = true;
       if (!exit && now - h.opened > P.maxHold && value < cost * (1 + 0.05)) exit = true;
       if (!exit) continue;
       h.exiting = true;
@@ -653,6 +713,7 @@ class Bot {
           filled: false,
           lastAddPrice: price,
           lastValue: 0,
+          tookPartial: false,
         });
         t.entries++;
         slotsLeft--;
